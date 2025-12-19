@@ -5,7 +5,6 @@
 #include "riscv.h"
 #include "defs.h"
 #include "fs.h"
-#include "proc.h"
 
 /*
  * the kernel's page table.
@@ -160,29 +159,6 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   return 0;
 }
 
-int
-remappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
-{
-  uint64 a, last;
-  pte_t *pte;
-
-  if(size == 0)
-    panic("mappages: size");
-  
-  a = PGROUNDDOWN(va);
-  last = PGROUNDDOWN(va + size - 1);
-  for(;;){
-    if((pte = walk(pagetable, a, 1)) == 0)
-      return -1;
-    *pte = PA2PTE(pa) | perm | PTE_V;
-    if(a == last)
-      break;
-    a += PGSIZE;
-    pa += PGSIZE;
-  }
-  return 0;
-}
-
 // Remove npages of mappings starting from va. va must be
 // page-aligned. The mappings must exist.
 // Optionally free the physical memory.
@@ -327,21 +303,20 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
+  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
       panic("uvmcopy: pte should exist");
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
-    if (*pte & PTE_W) {
-      *pte &= ~PTE_W;  // 变成不可写
-      *pte |= PTE_COW; // 设置 COW 标签
-      // sfence_vma();
-    }
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    addrefcount(pa);
-    if(mappages(new, i, PGSIZE, pa, flags) != 0){
+    if((mem = kalloc()) == 0)
+      goto err;
+    memmove(mem, (char*)pa, PGSIZE);
+    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+      kfree(mem);
       goto err;
     }
   }
@@ -375,36 +350,6 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    pte_t* pte = walk(pagetable, va0, 0);
-    if (*pte & PTE_COW) {
-      uint64 pa = PTE2PA(*pte);
-      if (kpagecheck(pa)) {
-        char *mem;
-        struct proc *p = myproc();
-        if((mem = kalloc()) == 0) {
-          printf("miss memory\n");
-          p->killed = 1;
-          exit(-1);
-        }
-        memmove(mem, (char*)(PGROUNDDOWN(pa)), PGSIZE);
-        uint flags = PTE_FLAGS(*pte);
-        flags &= ~PTE_COW;
-        flags |= PTE_W;
-        kfree((void*)PGROUNDDOWN(pa));
-        if(remappages(p->pagetable, PGROUNDDOWN(va0), PGSIZE, (uint64)mem, flags) != 0){
-          kfree(mem);
-          printf("mappages error\n");
-          p->killed = 1;
-          exit(-1);
-        }
-      } else {
-        *pte &= ~PTE_COW;
-        *pte |= PTE_W;
-      }
-    }
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0)
       return -1;

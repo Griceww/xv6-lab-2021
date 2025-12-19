@@ -1,0 +1,211 @@
+diff --git a/answers-thread.txt b/answers-thread.txt
+new file mode 100644
+index 0000000..67a9a94
+--- /dev/null
++++ b/answers-thread.txt
+@@ -0,0 +1 @@
++fjslkfsefje
+\ No newline at end of file
+diff --git a/notxv6/barrier.c b/notxv6/barrier.c
+index 12793e8..f73f9d0 100644
+--- a/notxv6/barrier.c
++++ b/notxv6/barrier.c
+@@ -30,7 +30,20 @@ barrier()
+   // Block until all threads have called barrier() and
+   // then increment bstate.round.
+   //
+-  
++  pthread_mutex_lock(&bstate.barrier_mutex);
++  int current_round = bstate.round;
++  bstate.nthread++;
++  // printf("(%d,%d)\n", bstate.nthread, nthread * (current_round + 1));
++  if (bstate.nthread == nthread) {
++    bstate.round++;
++    bstate.nthread = 0;
++  } else {
++    while (bstate.round == current_round) {
++      pthread_cond_wait(&bstate.barrier_cond, &bstate.barrier_mutex);
++    }
++  }
++  pthread_mutex_unlock(&bstate.barrier_mutex);
++  pthread_cond_broadcast(&bstate.barrier_cond);
+ }
+ 
+ static void *
+@@ -41,6 +54,7 @@ thread(void *xa)
+   int i;
+ 
+   for (i = 0; i < 20000; i++) {
++    // printf("check %d, %d\n", i, bstate.round);
+     int t = bstate.round;
+     assert (i == t);
+     barrier();
+diff --git a/notxv6/ph.c b/notxv6/ph.c
+index 82afe76..2d478e7 100644
+--- a/notxv6/ph.c
++++ b/notxv6/ph.c
+@@ -17,6 +17,7 @@ struct entry *table[NBUCKET];
+ int keys[NKEYS];
+ int nthread = 1;
+ 
++pthread_mutex_t lock[NBUCKET];            // declare a lock
+ 
+ double
+ now()
+@@ -40,6 +41,7 @@ static
+ void put(int key, int value)
+ {
+   int i = key % NBUCKET;
++  pthread_mutex_lock(&lock[i]);       // acquire lock
+ 
+   // is the key already present?
+   struct entry *e = 0;
+@@ -55,6 +57,8 @@ void put(int key, int value)
+     insert(key, value, &table[i], table[i]);
+   }
+ 
++  pthread_mutex_unlock(&lock[i]);     // release lock
++
+ }
+ 
+ static struct entry*
+@@ -62,12 +66,15 @@ get(int key)
+ {
+   int i = key % NBUCKET;
+ 
++  pthread_mutex_lock(&lock[i]);       // acquire lock
+ 
+   struct entry *e = 0;
+   for (e = table[i]; e != 0; e = e->next) {
+     if (e->key == key) break;
+   }
+ 
++  pthread_mutex_unlock(&lock[i]);     // release lock
++
+   return e;
+ }
+ 
+@@ -118,6 +125,10 @@ main(int argc, char *argv[])
+     keys[i] = random();
+   }
+ 
++  for (int i = 0; i < NBUCKET; ++i) {
++    pthread_mutex_init(&lock[i], NULL); // initialize the lock
++  }
++  
+   //
+   // first the puts
+   //
+diff --git a/time.txt b/time.txt
+new file mode 100644
+index 0000000..cabf43b
+--- /dev/null
++++ b/time.txt
+@@ -0,0 +1 @@
++24
+\ No newline at end of file
+diff --git a/user/uthread.c b/user/uthread.c
+index 06349f5..4730ec9 100644
+--- a/user/uthread.c
++++ b/user/uthread.c
+@@ -10,6 +10,8 @@
+ #define STACK_SIZE  8192
+ #define MAX_THREAD  4
+ 
++#define DOUBLEWORD_ALIGN 8
++#define STACK_ALIGN 16
+ 
+ struct thread {
+   char       stack[STACK_SIZE]; /* the thread's stack */
+@@ -31,6 +33,14 @@ thread_init(void)
+   current_thread->state = RUNNING;
+ }
+ 
++uint64 *
++save_area_base(struct thread *t)
++{
++    uint64 buf = (uint64)&t->stack[0];
++    uint64 base = (buf + (DOUBLEWORD_ALIGN - 1)) & ~(uint64)(DOUBLEWORD_ALIGN - 1);
++    return (uint64 *)base;
++}
++
+ void 
+ thread_schedule(void)
+ {
+@@ -39,6 +49,7 @@ thread_schedule(void)
+   /* Find another runnable thread. */
+   next_thread = 0;
+   t = current_thread + 1;
++  // 环形寻找下一个 RUNNABLE
+   for(int i = 0; i < MAX_THREAD; i++){
+     if(t >= all_thread + MAX_THREAD)
+       t = all_thread;
+@@ -58,10 +69,9 @@ thread_schedule(void)
+     next_thread->state = RUNNING;
+     t = current_thread;
+     current_thread = next_thread;
+-    /* YOUR CODE HERE
+-     * Invoke thread_switch to switch from t to next_thread:
+-     * thread_switch(??, ??);
+-     */
++    uint64 *t_save = save_area_base(t);
++    uint64 *current_save = save_area_base(current_thread);
++    thread_switch((uint64)t_save, (uint64)current_save);
+   } else
+     next_thread = 0;
+ }
+@@ -75,7 +85,13 @@ thread_create(void (*func)())
+     if (t->state == FREE) break;
+   }
+   t->state = RUNNABLE;
+-  // YOUR CODE HERE
++  
++  uint64 *save = save_area_base(t);
++  save[0] = (uint64)func;
++  for (int i = 1; i <= 12; i++)
++    save[i] = 0;
++  uint64 init_sp = ((uint64)&t->stack[STACK_SIZE]) & ~(uint64)(STACK_ALIGN - 1);
++  save[13] = init_sp;
+ }
+ 
+ void 
+diff --git a/user/uthread_switch.S b/user/uthread_switch.S
+index 5defb12..abb6ab0 100644
+--- a/user/uthread_switch.S
++++ b/user/uthread_switch.S
+@@ -7,5 +7,34 @@
+ 
+ 	.globl thread_switch
+ thread_switch:
+-	/* YOUR CODE HERE */
++  sd ra,   0(a0)
++  sd s0,   8(a0)
++  sd s1,  16(a0)
++  sd s2,  24(a0)
++  sd s3,  32(a0)
++  sd s4,  40(a0)
++  sd s5,  48(a0)
++  sd s6,  56(a0)
++  sd s7,  64(a0)
++  sd s8,  72(a0)
++  sd s9,  80(a0)
++  sd s10, 88(a0)
++  sd s11, 96(a0)
++  sd sp, 104(a0)
++
++  ld sp, 104(a1)
++  ld ra,   0(a1)
++  ld s0,   8(a1)
++  ld s1,  16(a1)
++  ld s2,  24(a1)
++  ld s3,  32(a1)
++  ld s4,  40(a1)
++  ld s5,  48(a1)
++  ld s6,  56(a1)
++  ld s7,  64(a1)
++  ld s8,  72(a1)
++  ld s9,  80(a1)
++  ld s10, 88(a1)
++  ld s11, 96(a1)
++
+ 	ret    /* return to ra */

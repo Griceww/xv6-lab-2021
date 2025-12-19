@@ -68,42 +68,9 @@ usertrap(void)
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
-    uint64 va = r_stval();
-    if (va >= MAXVA) {
-      printf("usertrap(): pid=%d tried to access va %p >= MAXVA\n", p->pid, va);
-      p->killed = 1;
-      exit(-1);
-    }
-    pte_t *pte = walk(p->pagetable, va, 0);
-    if (pte && (*pte & PTE_COW)) {
-      uint64 pa = PTE2PA(*pte);
-      if (kpagecheck(pa)) {
-        char *mem;
-        if((mem = kalloc()) == 0) {
-          printf("miss memory\n");
-          p->killed = 1;
-          exit(-1);
-        }
-        memmove(mem, (char*)(PGROUNDDOWN(pa)), PGSIZE);
-        uint flags = PTE_FLAGS(*pte);
-        flags &= ~PTE_COW;
-        flags |= PTE_W;
-        kfree((void*)PGROUNDDOWN(pa));
-        if(remappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)mem, flags) != 0){
-          kfree(mem);
-          printf("mappages error\n");
-          p->killed = 1;
-          exit(-1);
-        }
-      } else {
-        *pte &= ~PTE_COW;
-        *pte |= PTE_W;
-      }
-    } else {
-      printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
-      printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
-      p->killed = 1;
-    }
+    printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
+    printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
+    p->killed = 1;
   }
 
   if(p->killed)
