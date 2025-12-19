@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "syscall.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -72,13 +73,24 @@ usertrap(void)
     printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
     p->killed = 1;
   }
-
   if(p->killed)
     exit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  if(which_dev == 2) {
+    if (p->sigalarm->ticks > 0) {
+      if (p->sigalarm->run == 0) {
+        if ((--p->sigalarm->left) == 0) {
+          p->sigalarm->run = 1;
+          p->sigalarm->trapframe = *p->trapframe;
+          p->sigalarm->context = p->context;
+          p->trapframe->epc = (uint64)p->sigalarm->handler;
+          p->sigalarm->left = p->sigalarm->ticks;
+        }
+      }
+    }
     yield();
+  }
 
   usertrapret();
 }

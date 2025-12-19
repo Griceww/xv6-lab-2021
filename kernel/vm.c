@@ -261,25 +261,6 @@ uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
   return newsz;
 }
 
-void
-vmprint(pagetable_t pagetable, int lev)
-{
-  if (lev == 0) {
-    printf("page table %p\n", pagetable);
-  }
-  const char* pre_str = lev == 0 ? " .." : (lev == 1 ? " .. .." : " .. .. ..");
-  for(int i = 0; i < 512; i++){
-    pte_t pte = pagetable[i];
-    if(pte & PTE_V) {
-      uint64 child = PTE2PA(pte);
-      printf("%s%d: pte %p pa %p\n", pre_str, i, pte, child);
-      if ((pte & (PTE_R|PTE_W|PTE_X)) == 0) {
-        vmprint((pagetable_t)child, lev + 1);
-      }
-    }
-  }
-}
-
 // Recursively free page-table pages.
 // All leaf mappings must already have been removed.
 void
