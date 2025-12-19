@@ -1,15 +1,11 @@
 {
   "files.associations": {
-    "user.h": "c",
-    "types.h": "c",
-    "exception": "c",
-    "memory_resource": "c",
-    "iosfwd": "c",
-    "new": "c",
-    "ostream": "c",
-    "sstream": "c",
-    "stop_token": "c",
-    "streambuf": "c",
-    "stat.h": "c"
+    "array": "c",
+    "memory": "c",
+    "future": "c",
+    "istream": "c",
+    "functional": "c",
+    "tuple": "c",
+    "utility": "c"
   }
 }
