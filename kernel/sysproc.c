@@ -1,12 +1,11 @@
 #include "types.h"
 #include "riscv.h"
+#include "param.h"
 #include "defs.h"
 #include "date.h"
-#include "param.h"
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
-#include "sysinfo.h"
 
 uint64
 sys_exit(void)
@@ -47,6 +46,7 @@ sys_sbrk(void)
 
   if(argint(0, &n) < 0)
     return -1;
+  
   addr = myproc()->sz;
   if(growproc(n) < 0)
     return -1;
@@ -58,6 +58,7 @@ sys_sleep(void)
 {
   int n;
   uint ticks0;
+
 
   if(argint(0, &n) < 0)
     return -1;
@@ -73,6 +74,36 @@ sys_sleep(void)
   release(&tickslock);
   return 0;
 }
+
+
+#ifdef LAB_PGTBL
+int
+sys_pgaccess(void)
+{
+  uint64 ip;
+  int n;
+  unsigned int abits = 0;
+  uint64 dstva;
+  
+  if(argaddr(0, &ip) < 0)
+    return -1;
+  if(argint(1, &n) < 0)
+    return -1;
+  if(argaddr(2, &dstva) < 0)
+    return -1;
+  printf("%p\n", ip);
+  for (int i = 0; i < n; ++i) {
+    pte_t *pte = walk(myproc()->pagetable, (uint64)ip + i * PGSIZE, 0);
+    if ((pte != 0) && (((*pte) & PTE_A)) != 0) {
+      abits |= 1 << i;
+      (*pte) ^= PTE_A;
+      printf("%d\n", i);
+    }
+  }
+  copyout(myproc()->pagetable, dstva, (char *)&abits, sizeof(unsigned int) / sizeof(char));
+  return 0;
+}
+#endif
 
 uint64
 sys_kill(void)
@@ -95,24 +126,4 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
-}
-
-uint64
-sys_trace(void)
-{
-  myproc()->trace_mask = myproc()->trapframe->a0;
-  return 0;
-}
-
-uint64
-sys_sysinfo(void)
-{
-  struct proc *p = myproc();
-  uint64 addr = myproc()->trapframe->a0;
-  struct sysinfo st;
-  st.freemem = getfreemem();
-  st.nproc = getnproc();
-  if(copyout(p->pagetable, addr, (char *)&st, sizeof(st)) < 0)
-    return -1;
-  return 0;
 }
