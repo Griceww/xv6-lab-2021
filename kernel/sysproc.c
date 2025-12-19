@@ -55,7 +55,6 @@ sys_sbrk(void)
 uint64
 sys_sleep(void)
 {
-  backtrace();
   int n;
   uint ticks0;
 
@@ -95,25 +94,4 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
-}
-
-uint64
-sys_sigreturn(void)
-{
-  *myproc()->trapframe = myproc()->sigalarm->trapframe;
-  myproc()->context = myproc()->sigalarm->context;
-  myproc()->sigalarm->run = 0;
-  return 0;
-}
-
-uint64
-sys_sigalarm(void)
-{
-  uint64 ip;
-  argint(0, &myproc()->sigalarm->ticks);
-  argaddr(1, &ip);
-  myproc()->sigalarm->handler = (void*)ip;
-  myproc()->sigalarm->left = myproc()->sigalarm->ticks;
-  myproc()->sigalarm->run = 0;
-  return 0;
 }

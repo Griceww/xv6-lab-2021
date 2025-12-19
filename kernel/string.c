@@ -1,5 +1,7 @@
 #include "types.h"
 
+void            printf(char*, ...);
+
 void*
 memset(void *dst, int c, uint n)
 {

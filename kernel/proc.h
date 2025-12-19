@@ -1,3 +1,5 @@
+#include "spinlock.h"
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -80,15 +82,6 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
-struct sigalarm {
-  int ticks;
-  int left;
-  void (*handler)();
-  struct trapframe trapframe;
-  struct context context;
-  int run;
-};
-
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
 // Per-process state
@@ -104,7 +97,6 @@ struct proc {
 
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
-  struct sigalarm *sigalarm;
 
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack

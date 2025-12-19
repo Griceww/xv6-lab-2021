@@ -5,7 +5,6 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
-#include "syscall.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -69,28 +68,50 @@ usertrap(void)
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
-    printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
-    p->killed = 1;
+    uint64 va = r_stval();
+    if (va >= MAXVA) {
+      printf("usertrap(): pid=%d tried to access va %p >= MAXVA\n", p->pid, va);
+      p->killed = 1;
+      exit(-1);
+    }
+    pte_t *pte = walk(p->pagetable, va, 0);
+    if (pte && (*pte & PTE_COW)) {
+      uint64 pa = PTE2PA(*pte);
+      if (kpagecheck(pa)) {
+        char *mem;
+        if((mem = kalloc()) == 0) {
+          printf("miss memory\n");
+          p->killed = 1;
+          exit(-1);
+        }
+        memmove(mem, (char*)(PGROUNDDOWN(pa)), PGSIZE);
+        uint flags = PTE_FLAGS(*pte);
+        flags &= ~PTE_COW;
+        flags |= PTE_W;
+        kfree((void*)PGROUNDDOWN(pa));
+        if(remappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)mem, flags) != 0){
+          kfree(mem);
+          printf("mappages error\n");
+          p->killed = 1;
+          exit(-1);
+        }
+      } else {
+        *pte &= ~PTE_COW;
+        *pte |= PTE_W;
+      }
+    } else {
+      printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
+      printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
+      p->killed = 1;
+    }
   }
+
   if(p->killed)
     exit(-1);
 
   // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2) {
-    if (p->sigalarm->ticks > 0) {
-      if (p->sigalarm->run == 0) {
-        if ((--p->sigalarm->left) == 0) {
-          p->sigalarm->run = 1;
-          p->sigalarm->trapframe = *p->trapframe;
-          p->sigalarm->context = p->context;
-          p->trapframe->epc = (uint64)p->sigalarm->handler;
-          p->sigalarm->left = p->sigalarm->ticks;
-        }
-      }
-    }
+  if(which_dev == 2)
     yield();
-  }
 
   usertrapret();
 }
