@@ -579,7 +579,8 @@ writebig(char *s)
     printf("%s: error: creat big failed!\n", s);
     exit(1);
   }
-
+  
+  printf("%d\n", FSSIZE);
   for(i = 0; i < MAXFILE; i++){
     ((int*)buf)[0] = i;
     if(write(fd, buf, BSIZE) != BSIZE){

@@ -314,6 +314,30 @@ sys_open(void)
       end_op();
       return -1;
     }
+    // printf("3\n");
+    if (ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
+      int dep = 0;
+      for(;;) {
+        if (dep >= 10) {
+          iunlockput(ip);
+          end_op();
+          return -1;
+        }
+        char target[MAXPATH];
+        readi(ip, 0, (uint64)target, 0, sizeof(target));
+        iunlockput(ip);
+        if((ip = namei(target)) == 0){
+          end_op();
+          return -1;
+        }
+        ilock(ip);
+        if (ip->type != T_SYMLINK) {
+          break;
+        }
+        ++dep;
+      }
+    }
+    // printf("4\n");
   }
 
   if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
@@ -483,4 +507,48 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+uint64
+sys_symlink(void)
+{
+  char name[DIRSIZ], target[MAXPATH], path[MAXPATH];
+  struct inode *dp, *ip;
+
+  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
+    return -1;
+
+  begin_op();
+
+  if((dp = nameiparent(path, name)) == 0) {
+    iunlockput(dp);
+    return -1;
+  }
+
+  ilock(dp);
+
+  ip = ialloc(dp->dev, T_SYMLINK);
+  ilock(ip);
+  ip->nlink = 1;
+  writei(ip, 0, (uint64)target, 0, strlen(target));
+  iupdate(ip);
+  iunlock(ip);
+
+  if(dirlink(dp, name, ip->inum) < 0){
+    iunlockput(dp);
+    goto bad;
+  }
+  iunlockput(dp);
+  iput(ip);
+
+  end_op();
+
+  return 0;
+
+bad:
+  ilock(ip);
+  itrunc(ip);
+  iunlockput(ip);
+  end_op();
+  return -1;
 }
