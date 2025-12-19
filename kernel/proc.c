@@ -141,6 +141,11 @@ found:
   p->context.ra = (uint64)forkret;
   p->context.sp = p->kstack + PGSIZE;
 
+  for (int i = 0; i < 16; ++i) {
+    p->vma[i].used = 0;
+  }
+  p->top_mmap = TRAPFRAME;
+
   return p;
 }
 
@@ -287,6 +292,14 @@ fork(void)
     release(&np->lock);
     return -1;
   }
+  for (int i = 0; i < 16; ++i) {
+    np->vma[i] = p->vma[i];
+    struct vma *vma = &np->vma[i];
+    if (vma->used) {
+      vma->f->ref++;
+    }
+  }
+
   np->sz = p->sz;
 
   // copy saved user registers.
@@ -343,7 +356,29 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
-
+  for (int i = 0; i < 16; ++i) {
+    struct vma *vma = &p->vma[i];
+    if (vma->used) {
+      for (int len = 0; len < vma->length; len += PGSIZE) {
+        pte_t *pte = walk(p->pagetable, vma->addr + len, 0);
+        if (pte != 0 && *pte != 0) {
+          if (vma->flags == MAP_SHARED) {
+            begin_op();
+            ilock(vma->f->ip);
+            writei(vma->f->ip, 1, vma->addr + len, vma->offset, PGSIZE);
+            iunlock(vma->f->ip);
+            end_op();
+          }         
+          uint64 pa = PTE2PA(*pte);
+          kfree((void*)pa);
+          *pte = 0;
+        }
+        vma->offset += PGSIZE;
+      }
+      vma->f->ref--;
+      vma->used = 0;
+    }
+  }
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){
     if(p->ofile[fd]){

@@ -314,30 +314,6 @@ sys_open(void)
       end_op();
       return -1;
     }
-    // printf("3\n");
-    if (ip->type == T_SYMLINK && !(omode & O_NOFOLLOW)) {
-      int dep = 0;
-      for(;;) {
-        if (dep >= 10) {
-          iunlockput(ip);
-          end_op();
-          return -1;
-        }
-        char target[MAXPATH];
-        readi(ip, 0, (uint64)target, 0, sizeof(target));
-        iunlockput(ip);
-        if((ip = namei(target)) == 0){
-          end_op();
-          return -1;
-        }
-        ilock(ip);
-        if (ip->type != T_SYMLINK) {
-          break;
-        }
-        ++dep;
-      }
-    }
-    // printf("4\n");
   }
 
   if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
@@ -510,45 +486,92 @@ sys_pipe(void)
 }
 
 uint64
-sys_symlink(void)
+sys_mmap(void)
 {
-  char name[DIRSIZ], target[MAXPATH], path[MAXPATH];
-  struct inode *dp, *ip;
-
-  if(argstr(0, target, MAXPATH) < 0 || argstr(1, path, MAXPATH) < 0)
-    return -1;
-
-  begin_op();
-
-  if((dp = nameiparent(path, name)) == 0) {
-    iunlockput(dp);
-    return -1;
+  uint64 addr;
+  int length, prot, flags, fd, offset;
+  struct file *f;
+  struct proc *p = myproc();
+  if (argaddr(0, &addr) < 0 || argint(1, &length) || argint(2, &prot) < 0 || argint(3, &flags) || 
+      argint(4, &fd) || argint(5, &offset) < 0) {
+    return 0xffffffffffffffff;
+  }
+  if (addr != 0) {
+    panic("mmap addr != 0");
+  }
+  if (length == 0) {
+    panic("sys_mmap length");
+  }
+  if(fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) {
+    return 0xffffffffffffffff;
+  }
+  if ((prot & PROT_READ) && !f->readable) {
+    return 0xffffffffffffffff;
+  }
+  if (flags == MAP_SHARED && (prot & PROT_WRITE) && !f->writable) {
+    return 0xffffffffffffffff;
   }
 
-  ilock(dp);
-
-  ip = ialloc(dp->dev, T_SYMLINK);
-  ilock(ip);
-  ip->nlink = 1;
-  writei(ip, 0, (uint64)target, 0, strlen(target));
-  iupdate(ip);
-  iunlock(ip);
-
-  if(dirlink(dp, name, ip->inum) < 0){
-    iunlockput(dp);
-    goto bad;
+  int idx;
+  for (idx = 0; idx < 16; ++idx) {
+    if (!p->vma[idx].used) {
+      break;
+    }
   }
-  iunlockput(dp);
-  iput(ip);
+  struct vma *vma = &p->vma[idx];
+  vma->addr = p->top_mmap = PGROUNDDOWN(p->top_mmap - length);
+  vma->length = (length + PGSIZE - 1) / PGSIZE * PGSIZE;
+  vma->prot = prot;
+  vma->flags = flags;
+  vma->f = f;
+  f->ref++;
+  vma->offset = offset;
+  vma->used = 1;
+  return vma->addr;
+}
 
-  end_op();
-
-  return 0;
-
-bad:
-  ilock(ip);
-  itrunc(ip);
-  iunlockput(ip);
-  end_op();
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int length;
+  struct proc *p = myproc();
+  if (argaddr(0, &addr) < 0 || argint(1, &length) < 0) {
+    return -1;
+  }
+  if (length == 0 || length % PGSIZE != 0) {
+    panic("sys_munmap length");
+  }
+  for (int i = 0; i < 16; ++i) {
+    struct vma *vma = &p->vma[i];
+    if (vma->used && vma->addr == addr) {
+      if (length > vma->length) {
+        length = vma->length;
+      }
+      for (int len = 0; len < length; len += PGSIZE) {
+        pte_t *pte = walk(p->pagetable, addr + len, 0);
+        if (pte != 0 && *pte != 0) {
+          if (vma->flags == MAP_SHARED) {
+            begin_op();
+            ilock(vma->f->ip);
+            writei(vma->f->ip, 1, addr + len, vma->offset, PGSIZE);
+            iunlock(vma->f->ip);
+            end_op();
+          }
+          uint64 pa = PTE2PA(*pte);
+          kfree((void*)pa);
+          *pte = 0;
+        }
+        vma->offset += PGSIZE;
+      }
+      vma->addr += length;
+      vma->length -= length;
+      if (!vma->length) {
+        vma->f->ref--;
+        vma->used = 0;
+      }
+      return 0;
+    }
+  }
   return -1;
 }

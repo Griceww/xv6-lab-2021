@@ -244,8 +244,7 @@ endif
 
 ifeq ($(LAB),fs)
 UPROGS += \
-	$U/_bigfile\
-	$U/_symlinktest
+	$U/_bigfile
 endif
 
 
@@ -254,6 +253,9 @@ ifeq ($(LAB),net)
 UPROGS += \
 	$U/_nettests
 endif
+
+UPROGS += \
+	$U/_mmaptest
 
 UEXTRA=
 ifeq ($(LAB),util)

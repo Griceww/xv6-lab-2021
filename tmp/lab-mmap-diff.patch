@@ -1,0 +1,397 @@
+diff --git a/Makefile b/Makefile
+index 7a7e380..e88070d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -254,6 +254,9 @@ UPROGS += \
+ 	$U/_nettests
+ endif
+ 
++UPROGS += \
++	$U/_mmaptest
++
+ UEXTRA=
+ ifeq ($(LAB),util)
+ 	UEXTRA += user/xargstest.sh
+diff --git a/kernel/defs.h b/kernel/defs.h
+index 3564db4..033e5f7 100644
+--- a/kernel/defs.h
++++ b/kernel/defs.h
+@@ -170,6 +170,7 @@ uint64          walkaddr(pagetable_t, uint64);
+ int             copyout(pagetable_t, uint64, char *, uint64);
+ int             copyin(pagetable_t, char *, uint64, uint64);
+ int             copyinstr(pagetable_t, char *, uint64, uint64);
++pte_t *         walk(pagetable_t, uint64, int);
+ 
+ // plic.c
+ void            plicinit(void);
+diff --git a/kernel/file.h b/kernel/file.h
+index b076d1d..19eda5a 100644
+--- a/kernel/file.h
++++ b/kernel/file.h
+@@ -1,3 +1,8 @@
++#pragma once
++
++#include "fs.h"
++#include "sleeplock.h"
++
+ struct file {
+   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE } type;
+   int ref; // reference count
+diff --git a/kernel/fs.c b/kernel/fs.c
+index 40c9bd4..da4f4fd 100644
+--- a/kernel/fs.c
++++ b/kernel/fs.c
+@@ -493,7 +493,6 @@ writei(struct inode *ip, int user_src, uint64 src, uint off, uint n)
+     return -1;
+   if(off + n > MAXFILE*BSIZE)
+     return -1;
+-
+   for(tot=0; tot<n; tot+=m, off+=m, src+=m){
+     bp = bread(ip->dev, bmap(ip, off/BSIZE));
+     m = min(n - tot, BSIZE - off%BSIZE);
+diff --git a/kernel/fs.h b/kernel/fs.h
+index 139dcc9..c210b07 100644
+--- a/kernel/fs.h
++++ b/kernel/fs.h
+@@ -1,3 +1,5 @@
++#pragma once
++
+ // On-disk file system format.
+ // Both the kernel and user programs use this header file.
+ 
+diff --git a/kernel/proc.c b/kernel/proc.c
+index 22e7ce4..c8bfc24 100644
+--- a/kernel/proc.c
++++ b/kernel/proc.c
+@@ -141,6 +141,11 @@ found:
+   p->context.ra = (uint64)forkret;
+   p->context.sp = p->kstack + PGSIZE;
+ 
++  for (int i = 0; i < 16; ++i) {
++    p->vma[i].used = 0;
++  }
++  p->top_mmap = TRAPFRAME;
++
+   return p;
+ }
+ 
+@@ -287,6 +292,14 @@ fork(void)
+     release(&np->lock);
+     return -1;
+   }
++  for (int i = 0; i < 16; ++i) {
++    np->vma[i] = p->vma[i];
++    struct vma *vma = &np->vma[i];
++    if (vma->used) {
++      vma->f->ref++;
++    }
++  }
++
+   np->sz = p->sz;
+ 
+   // copy saved user registers.
+@@ -343,7 +356,29 @@ exit(int status)
+ 
+   if(p == initproc)
+     panic("init exiting");
+-
++  for (int i = 0; i < 16; ++i) {
++    struct vma *vma = &p->vma[i];
++    if (vma->used) {
++      for (int len = 0; len < vma->length; len += PGSIZE) {
++        pte_t *pte = walk(p->pagetable, vma->addr + len, 0);
++        if (pte != 0 && *pte != 0) {
++          if (vma->flags == MAP_SHARED) {
++            begin_op();
++            ilock(vma->f->ip);
++            writei(vma->f->ip, 1, vma->addr + len, vma->offset, PGSIZE);
++            iunlock(vma->f->ip);
++            end_op();
++          }         
++          uint64 pa = PTE2PA(*pte);
++          kfree((void*)pa);
++          *pte = 0;
++        }
++        vma->offset += PGSIZE;
++      }
++      vma->f->ref--;
++      vma->used = 0;
++    }
++  }
+   // Close all open files.
+   for(int fd = 0; fd < NOFILE; fd++){
+     if(p->ofile[fd]){
+diff --git a/kernel/proc.h b/kernel/proc.h
+index f6ca8b7..2dea81f 100644
+--- a/kernel/proc.h
++++ b/kernel/proc.h
+@@ -1,3 +1,6 @@
++#include "file.h"
++#include "fcntl.h"
++
+ // Saved registers for kernel context switches.
+ struct context {
+   uint64 ra;
+@@ -82,6 +85,16 @@ struct trapframe {
+ 
+ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+ 
++struct vma {
++  uint64 addr;    // va
++  uint length;
++  int prot;
++  int flags;
++  struct file *f;
++  uint offset;
++  int used;
++};
++
+ // Per-process state
+ struct proc {
+   struct spinlock lock;
+@@ -105,4 +118,6 @@ struct proc {
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
+   char name[16];               // Process name (debugging)
++  struct vma vma[16];          // Mmap
++  uint64 top_mmap;
+ };
+diff --git a/kernel/sleeplock.h b/kernel/sleeplock.h
+index 110e6f3..074c544 100644
+--- a/kernel/sleeplock.h
++++ b/kernel/sleeplock.h
+@@ -1,3 +1,5 @@
++#pragma once
++
+ // Long-term locks for processes
+ struct sleeplock {
+   uint locked;       // Is the lock held?
+diff --git a/kernel/syscall.c b/kernel/syscall.c
+index c1b3670..7320633 100644
+--- a/kernel/syscall.c
++++ b/kernel/syscall.c
+@@ -104,6 +104,8 @@ extern uint64 sys_unlink(void);
+ extern uint64 sys_wait(void);
+ extern uint64 sys_write(void);
+ extern uint64 sys_uptime(void);
++extern uint64 sys_mmap(void);
++extern uint64 sys_munmap(void);
+ 
+ static uint64 (*syscalls[])(void) = {
+ [SYS_fork]    sys_fork,
+@@ -127,6 +129,8 @@ static uint64 (*syscalls[])(void) = {
+ [SYS_link]    sys_link,
+ [SYS_mkdir]   sys_mkdir,
+ [SYS_close]   sys_close,
++[SYS_mmap]    sys_mmap,
++[SYS_munmap]  sys_munmap,
+ };
+ 
+ void
+diff --git a/kernel/syscall.h b/kernel/syscall.h
+index bc5f356..f522c17 100644
+--- a/kernel/syscall.h
++++ b/kernel/syscall.h
+@@ -20,3 +20,5 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++#define SYS_mmap   22
++#define SYS_munmap 23
+\ No newline at end of file
+diff --git a/kernel/sysfile.c b/kernel/sysfile.c
+index 5dc453b..4842faa 100644
+--- a/kernel/sysfile.c
++++ b/kernel/sysfile.c
+@@ -484,3 +484,94 @@ sys_pipe(void)
+   }
+   return 0;
+ }
++
++uint64
++sys_mmap(void)
++{
++  uint64 addr;
++  int length, prot, flags, fd, offset;
++  struct file *f;
++  struct proc *p = myproc();
++  if (argaddr(0, &addr) < 0 || argint(1, &length) || argint(2, &prot) < 0 || argint(3, &flags) || 
++      argint(4, &fd) || argint(5, &offset) < 0) {
++    return 0xffffffffffffffff;
++  }
++  if (addr != 0) {
++    panic("mmap addr != 0");
++  }
++  if (length == 0) {
++    panic("sys_mmap length");
++  }
++  if(fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) {
++    return 0xffffffffffffffff;
++  }
++  if ((prot & PROT_READ) && !f->readable) {
++    return 0xffffffffffffffff;
++  }
++  if (flags == MAP_SHARED && (prot & PROT_WRITE) && !f->writable) {
++    return 0xffffffffffffffff;
++  }
++
++  int idx;
++  for (idx = 0; idx < 16; ++idx) {
++    if (!p->vma[idx].used) {
++      break;
++    }
++  }
++  struct vma *vma = &p->vma[idx];
++  vma->addr = p->top_mmap = PGROUNDDOWN(p->top_mmap - length);
++  vma->length = (length + PGSIZE - 1) / PGSIZE * PGSIZE;
++  vma->prot = prot;
++  vma->flags = flags;
++  vma->f = f;
++  f->ref++;
++  vma->offset = offset;
++  vma->used = 1;
++  return vma->addr;
++}
++
++uint64
++sys_munmap(void)
++{
++  uint64 addr;
++  int length;
++  struct proc *p = myproc();
++  if (argaddr(0, &addr) < 0 || argint(1, &length) < 0) {
++    return -1;
++  }
++  if (length == 0 || length % PGSIZE != 0) {
++    panic("sys_munmap length");
++  }
++  for (int i = 0; i < 16; ++i) {
++    struct vma *vma = &p->vma[i];
++    if (vma->used && vma->addr == addr) {
++      if (length > vma->length) {
++        length = vma->length;
++      }
++      for (int len = 0; len < length; len += PGSIZE) {
++        pte_t *pte = walk(p->pagetable, addr + len, 0);
++        if (pte != 0 && *pte != 0) {
++          if (vma->flags == MAP_SHARED) {
++            begin_op();
++            ilock(vma->f->ip);
++            writei(vma->f->ip, 1, addr + len, vma->offset, PGSIZE);
++            iunlock(vma->f->ip);
++            end_op();
++          }
++          uint64 pa = PTE2PA(*pte);
++          kfree((void*)pa);
++          *pte = 0;
++        }
++        vma->offset += PGSIZE;
++      }
++      vma->addr += length;
++      vma->length -= length;
++      if (!vma->length) {
++        vma->f->ref--;
++        vma->used = 0;
++      }
++      return 0;
++    }
++  }
++  return -1;
++}
+\ No newline at end of file
+diff --git a/kernel/trap.c b/kernel/trap.c
+index a63249e..f8ee8c0 100644
+--- a/kernel/trap.c
++++ b/kernel/trap.c
+@@ -5,6 +5,7 @@
+ #include "spinlock.h"
+ #include "proc.h"
+ #include "defs.h"
++#include "fcntl.h"
+ 
+ struct spinlock tickslock;
+ uint ticks;
+@@ -68,9 +69,48 @@ usertrap(void)
+   } else if((which_dev = devintr()) != 0){
+     // ok
+   } else {
+-    printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
+-    printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
+-    p->killed = 1;
++    uint64 va = r_stval();
++    if (va >= MAXVA) {
++      printf("usertrap(): pid=%d tried to access va %p >= MAXVA\n", p->pid, va);
++      p->killed = 1;
++      exit(-1);
++    }
++    struct proc *p = myproc();
++    int flag = 0;
++    for (int i = 0; i < 16; ++i) {
++      struct vma *vma = &p->vma[i];
++      if (vma->used == 1 && vma->addr <= va && va < vma->addr + vma->length) {
++        flag = 1;
++        pte_t *pte = walk(p->pagetable, va, 1);
++        uint64 pa;
++        if ((pa = (uint64)kalloc()) == 0) {
++          printf("miss memory\n");
++          p->killed = 1;
++          exit(-1);
++        }
++        memset((void*)pa, 0, PGSIZE);
++        *pte = PA2PTE(pa) | PTE_V | PTE_U;
++        if (vma->prot & PROT_READ) {
++          *pte |= PTE_R;
++        }
++        if (vma->prot & PROT_WRITE) {
++          *pte |= PTE_W;
++        }
++        if (vma->f->type != FD_INODE) {
++          panic("vma type != inode");
++        }
++        struct inode *ip = vma->f->ip;
++        ilock(ip);
++        readi(ip, 1, va, (va - vma->addr) / PGSIZE * PGSIZE, PGSIZE);
++        iunlock(ip);
++      }
++    }
++    if (flag == 0) {
++      printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
++      printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
++      p->killed = 1;
++      exit(-1);
++    }
+   }
+ 
+   if(p->killed)
+diff --git a/time.txt b/time.txt
+new file mode 100644
+index 0000000..cabf43b
+--- /dev/null
++++ b/time.txt
+@@ -0,0 +1 @@
++24
+\ No newline at end of file
+diff --git a/user/user.h b/user/user.h
+index b71ecda..11d5170 100644
+--- a/user/user.h
++++ b/user/user.h
+@@ -23,6 +23,8 @@ int getpid(void);
+ char* sbrk(int);
+ int sleep(int);
+ int uptime(void);
++void *mmap(void *addr, int length, int prot, int flags, int fd, int offset);
++int munmap(void *addr, int length);
+ 
+ // ulib.c
+ int stat(const char*, struct stat*);
+diff --git a/user/usys.pl b/user/usys.pl
+index 01e426e..f6e8b06 100755
+--- a/user/usys.pl
++++ b/user/usys.pl
+@@ -36,3 +36,5 @@ entry("getpid");
+ entry("sbrk");
+ entry("sleep");
+ entry("uptime");
++entry("mmap");
++entry("munmap");
+\ No newline at end of file

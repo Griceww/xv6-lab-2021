@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "fcntl.h"
 
 struct spinlock tickslock;
 uint ticks;
@@ -68,9 +69,48 @@ usertrap(void)
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {
-    printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
-    p->killed = 1;
+    uint64 va = r_stval();
+    if (va >= MAXVA) {
+      printf("usertrap(): pid=%d tried to access va %p >= MAXVA\n", p->pid, va);
+      p->killed = 1;
+      exit(-1);
+    }
+    struct proc *p = myproc();
+    int flag = 0;
+    for (int i = 0; i < 16; ++i) {
+      struct vma *vma = &p->vma[i];
+      if (vma->used == 1 && vma->addr <= va && va < vma->addr + vma->length) {
+        flag = 1;
+        pte_t *pte = walk(p->pagetable, va, 1);
+        uint64 pa;
+        if ((pa = (uint64)kalloc()) == 0) {
+          printf("miss memory\n");
+          p->killed = 1;
+          exit(-1);
+        }
+        memset((void*)pa, 0, PGSIZE);
+        *pte = PA2PTE(pa) | PTE_V | PTE_U;
+        if (vma->prot & PROT_READ) {
+          *pte |= PTE_R;
+        }
+        if (vma->prot & PROT_WRITE) {
+          *pte |= PTE_W;
+        }
+        if (vma->f->type != FD_INODE) {
+          panic("vma type != inode");
+        }
+        struct inode *ip = vma->f->ip;
+        ilock(ip);
+        readi(ip, 1, va, (va - vma->addr) / PGSIZE * PGSIZE, PGSIZE);
+        iunlock(ip);
+      }
+    }
+    if (flag == 0) {
+      printf("usertrap(): unexpected scause %p pid=%d\n", r_scause(), p->pid);
+      printf("            sepc=%p stval=%p\n", r_sepc(), r_stval());
+      p->killed = 1;
+      exit(-1);
+    }
   }
 
   if(p->killed)
